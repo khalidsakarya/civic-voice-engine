@@ -26,6 +26,10 @@ require('dotenv').config();
 
 const { getDb }         = require('../firebase/client');
 const { writeAuditLog } = require('../firebase/auditLog');
+const { skippedCount }  = require('../firebase/caOfficialWriteGuard');
+
+/** Audit status: patches that the Canadian official-records guard skipped are not reported as updates. */
+const statusFor = (changed, skipped) => (changed - skipped > 0 ? 'updated' : skipped > 0 ? 'skipped_official_pipeline' : 'unchanged');
 const {
   fetchDeptSources,
   titleToDeptKey,
@@ -102,6 +106,7 @@ async function validateUSCabinet() {
   console.log(`[validate:US] Unchanged: ${unchanged.join(', ') || 'none'}`);
   if (missing.length) console.log(`[validate:US] Missing:   ${missing.map(m => m.key).join(', ')}`);
 
+  let skipped = 0;
   if (changes.length === 0) {
     console.log('[validate:US] No cabinet changes detected. Firestore is up to date.');
   } else {
@@ -109,6 +114,7 @@ async function validateUSCabinet() {
     const db    = getDb();
     const batch = db.batch();
     for (const c of changes) {
+      const before = skippedCount();
       batch.update(db.collection(COLLECTION).doc(c.docId), {
         name:          c.newName,
         source_url:    c.url,
@@ -116,9 +122,10 @@ async function validateUSCabinet() {
         last_updated:  _ts,
         previous_name: c.oldName,
       });
+      if (skippedCount() > before) skipped += 1;
     }
     await batch.commit();
-    console.log(`[validate:US] Firestore updated — ${changes.length} document(s) patched`);
+    console.log(`[validate:US] Firestore updated — ${changes.length - skipped} document(s) patched${skipped ? `, ${skipped} skipped by the Canadian official-records guard` : ''}`);
   }
 
   await writeAuditLog({
@@ -127,7 +134,8 @@ async function validateUSCabinet() {
     data_pull_timestamp: _ts,
     source_endpoint:     'dept-direct-validation',
     record_count:        liveData.size,
-    import_status:       changes.length > 0 ? 'updated' : 'unchanged',
+    import_status:       statusFor(changes.length, skipped),
+    ...(skipped > 0 && { skipped_official_records: skipped }),
     scheduler_tier:      SCHEDULER_TIER,
     ...(changes.length > 0 && { changes: changes.map(c => `${c.key}: ${c.oldName} → ${c.newName}`) }),
   });
@@ -190,6 +198,7 @@ async function validateJurisdictionCabinet(jurisdiction, liveData, keyPositions)
   console.log(`[validate:${jurisdiction}] Unchanged: ${unchanged.join(', ') || 'none'}`);
   if (missing.length) console.log(`[validate:${jurisdiction}] Missing:   ${missing.map(m => m.key).join(', ')}`);
 
+  let skipped = 0;
   if (changes.length === 0) {
     console.log(`[validate:${jurisdiction}] All key positions match. Firestore is up to date.`);
   } else {
@@ -201,10 +210,12 @@ async function validateJurisdictionCabinet(jurisdiction, liveData, keyPositions)
       if (c.oldName  !== c.newName)  Object.assign(fields, { name: c.newName, previous_name: c.oldName });
       if (c.oldTitle !== c.newTitle) fields.title = c.newTitle;
       if (c.url)                     fields.source_url = c.url;
+      const before = skippedCount();
       batch.update(db.collection(COLLECTION).doc(c.docId), fields);
+      if (skippedCount() > before) skipped += 1;
     }
     await batch.commit();
-    console.log(`[validate:${jurisdiction}] Firestore updated — ${changes.length} document(s) patched`);
+    console.log(`[validate:${jurisdiction}] Firestore updated — ${changes.length - skipped} document(s) patched${skipped ? `, ${skipped} skipped by the Canadian official-records guard` : ''}`);
   }
 
   await writeAuditLog({
@@ -213,7 +224,8 @@ async function validateJurisdictionCabinet(jurisdiction, liveData, keyPositions)
     data_pull_timestamp: _ts,
     source_endpoint:     `listing-page-validation-${jurisdiction.toLowerCase()}`,
     record_count:        liveData.size,
-    import_status:       changes.length > 0 ? 'updated' : 'unchanged',
+    import_status:       statusFor(changes.length, skipped),
+    ...(skipped > 0 && { skipped_official_records: skipped }),
     scheduler_tier:      SCHEDULER_TIER,
     ...(changes.length > 0 && {
       changes: changes.map(c => `${c.key}: ${c.oldName}→${c.newName}; title ${c.oldTitle}→${c.newTitle}`),
