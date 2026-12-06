@@ -50,7 +50,7 @@ test('not protected: other jurisdictions (incl. US-CA California), other collect
     ['votes/45-1-119', { billId: 'C-5' }],
     ['member_votes/ca-x', { jurisdiction: 'CA' }],
     ['member_attendance/x', { jurisdiction: 'CA' }],
-    ['social_stats/CA_unemploymentRate', { jurisdiction: 'CA' }],
+    ['social_stats/CA_unemployment', { jurisdiction: 'CA' }], // only social_stats/CA_unemploymentRate is protected
     ['summary_stats/member_stats', {}],
     ['scheduler_status/weekly', {}],
     ['members/ca-mp-1/history/x', { jurisdiction: 'CA' }],
@@ -186,6 +186,167 @@ test('DocumentReference and BulkWriter: protected writes resolve immediately wit
     assert.strictEqual(await within(bw.set(db.doc('ministers/ca-min-2'), { name: 'M' }), 1000, 'bulkWriter.set'), undefined);
     await within(bw.close(), 1000, 'bulkWriter.close');
   });
+});
+
+test('social_stats: exactly social_stats/CA_unemploymentRate is protected, whatever the data; every other stat stays writable', () => {
+  for (const d of [null, {}, { country: 'CA', statName: 'unemploymentRate', value: 6.5 }, { jurisdiction: 'US' }, { jurisdiction: 'CA' }]) {
+    assert.ok(G.protectedReason('social_stats/CA_unemploymentRate', d), `social_stats/CA_unemploymentRate ${JSON.stringify(d)} must be protected`);
+  }
+  const allowed = [
+    'social_stats/CA_unemployment', // legacy quarterly-shape stat
+    'social_stats/CA_2026_Q4_unemployment', // uploadSocialStats id shape
+    'social_stats/CA_cpiInflation',
+    'social_stats/CA_povertyRate',
+    'social_stats/US_unemploymentRate',
+    'social_stats/UK_unemploymentRate',
+    'social_stats/AU_unemploymentRate',
+    'social_stats/ca_unemploymentRate', // Firestore ids are case-sensitive: a different document
+    'social_stats/CA_unemploymentRate_old',
+    'social_stats/CA_unemploymentRate/history/2026-11', // subcollection
+    'government_stats/CA_unemploymentRate',
+  ];
+  for (const p of allowed) {
+    for (const d of [null, { country: 'CA', value: 1 }]) assert.strictEqual(G.protectedReason(p, d), null, `${p} ${JSON.stringify(d)} must stay writable`);
+  }
+});
+
+test('social_stats: WriteBatch, DocumentReference and BulkWriter skip CA_unemploymentRate (set/create/update/delete) and keep the rest', async () => {
+  G.installCaOfficialWriteGuard();
+  const db = new Firestore({ projectId: 'demo-guard' });
+  const target = db.doc('social_stats/CA_unemploymentRate');
+  const batch = db.batch();
+  const before = G.skippedCount();
+  await quiet(() => {
+    batch.set(target, { country: 'CA', value: 6.9 });
+    batch.set(target, { value: 6.9 }, { merge: true });
+    batch.create(target, { country: 'CA' });
+    batch.update(target, { value: 6.9 });
+    batch.update(target, 'value', 6.9);
+    batch.delete(target);
+    batch.set(db.doc('social_stats/CA_unemployment'), { country: 'CA', value: 6.9 });
+    batch.set(db.doc('social_stats/US_unemploymentRate'), { country: 'US', value: 4.1 });
+    batch.delete(db.doc('social_stats/UK_unemploymentRate'));
+  });
+  assert.strictEqual(G.skippedCount() - before, 6, 'all six writes of the protected document are skipped');
+  assert.deepStrictEqual(batch._ops.map((o) => o.docPath), ['social_stats/CA_unemployment', 'social_stats/US_unemploymentRate', 'social_stats/UK_unemploymentRate']);
+  await quiet(async () => {
+    for (const [op, call] of [['set', () => target.set({ value: 1 })], ['create', () => target.create({ value: 1 })], ['update', () => target.update({ value: 1 })], ['delete', () => target.delete()]]) {
+      assert.strictEqual(await within(call(), 1000, `doc.${op}`), undefined);
+    }
+    const bw = db.bulkWriter();
+    assert.strictEqual(await within(bw.set(target, { value: 1 }), 1000, 'bulkWriter.set'), undefined);
+    assert.strictEqual(await within(bw.delete(target), 1000, 'bulkWriter.delete'), undefined);
+    await within(bw.close(), 1000, 'bulkWriter.close');
+  });
+  assert.ok(G.skippedWrites().some((s) => s.op === 'bulkWriter.delete' && s.path === 'social_stats/CA_unemploymentRate'));
+});
+
+test('social_stats uploaders: canonical wipe keeps CA_unemploymentRate; every other record is still deleted/written; skips reported separately', async () => {
+  G.installCaOfficialWriteGuard();
+  const db = new Firestore({ projectId: 'demo-guard' });
+  const { WriteBatch } = require('firebase-admin/firestore');
+  const OUT = path.join(ROOT, 'output');
+  const ts = '2026-12-01T00-00-00Z';
+  const liveRecords = [
+    { country: 'CA', metric: 'unemploymentRate', value: 7.1, date: '2025-01' }, // stale table 14-10-0017-01 value
+    { country: 'CA', metric: 'cpiInflation', value: 2.0, date: '2026-10' },
+    { country: 'US', metric: 'unemploymentRate', value: 4.1, date: '2026-10' },
+    { country: 'UK', metric: 'unemploymentRate', value: 4.3, date: '2026-09' },
+    { country: 'AU', metric: 'unemploymentRate', value: 4.0, date: '2026-10' },
+  ];
+  const tree = {
+    socialstats: {
+      [`live_fetch_${ts}.json`]: { fetchedAt: ts, records: liveRecords },
+      [`socialstats_CA_${ts}.json`]: { country: 'CA', quarter: 'Q4', year: 2026, unemployment: { rate: 6.5, year: 2026 } },
+      [`socialstats_US_${ts}.json`]: { country: 'US', quarter: 'Q4', year: 2026, unemployment: { rate: 4.1, year: 2026 } },
+    },
+    targeted: {
+      [`targeted_${ts}.json`]: { fetchedAt: ts, results: [
+        { ok: true, country: 'CA', stat: 'unemploymentRate', value: 7.1 },
+        { ok: true, country: 'US', stat: 'unemploymentRate', value: 4.1 },
+        { ok: true, country: 'UK', stat: 'unemploymentRate', value: 4.3 },
+        { ok: true, country: 'AU', stat: 'povertyRate', value: 13.4 },
+        { ok: false, country: 'US', stat: 'drugOverdoses' },
+      ] },
+    },
+  };
+  const existingIds = ['CA_unemploymentRate', 'CA_unemployment', 'US_unemploymentRate', 'CA_2026_Q4_unemployment', 'AU_povertyRate'];
+  // Offline output/ tree: never reads or writes the real output/ directory.
+  const inOut = (p) => { const rel = path.relative(OUT, String(p)); return !rel.startsWith('..') && !path.isAbsolute(rel); };
+  const lookup = (p) => path.relative(OUT, String(p)).split(path.sep).filter(Boolean).reduce((node, k) => (node && typeof node === 'object' ? node[k] : undefined), tree);
+  const saved = { existsSync: fs.existsSync, readdirSync: fs.readdirSync, readFileSync: fs.readFileSync };
+  fs.existsSync = (p, ...a) => (inOut(p) ? lookup(p) !== undefined : saved.existsSync(p, ...a));
+  fs.readdirSync = (p, ...a) => (inOut(p) ? Object.keys(lookup(p) || {}) : saved.readdirSync(p, ...a));
+  fs.readFileSync = (p, ...a) => (inOut(p) ? JSON.stringify(lookup(p)) : saved.readFileSync(p, ...a));
+
+  const fakeDb = {
+    batch: () => db.batch(),
+    collection: (name) => {
+      const c = db.collection(name);
+      if (name === 'social_stats') c.get = async () => ({ size: existingIds.length, docs: existingIds.map((id) => ({ id, ref: c.doc(id) })) });
+      return c;
+    },
+  };
+  const clientPath = require.resolve('../src/firebase/client');
+  const uploaderPath = require.resolve('../src/firebase/uploader');
+  const savedClient = require.cache[clientPath];
+  const savedCommit = WriteBatch.prototype.commit;
+  let commits = [];
+  require.cache[clientPath] = { id: clientPath, filename: clientPath, loaded: true, exports: { getDb: () => fakeDb } };
+  delete require.cache[uploaderPath];
+  WriteBatch.prototype.commit = function fakeCommit() {
+    commits.push(this._ops.map((o) => ({ path: o.docPath, op: 'delete' in o.op() ? 'delete' : 'set' })));
+    return Promise.resolve([]);
+  };
+  const logs = [];
+  const w = console.warn; const l = console.log;
+  console.warn = (m) => logs.push(String(m)); console.log = (m) => logs.push(String(m));
+  const PROTECTED = 'social_stats/CA_unemploymentRate';
+  const run = async (fn) => { commits = []; logs.length = 0; const n = await fn(); return { n, ops: commits.flat(), batches: commits, logs: logs.slice() }; };
+  try {
+    const U = require('../src/firebase/uploader');
+
+    // Canonical (upload:social-stats): wipe then rewrite the 10 stats x 4 countries matrix (40 documents).
+    const canon = await run(U.uploadSocialStatsCanonical);
+    const [dels, sets] = canon.batches;
+    assert.deepStrictEqual(dels.map((o) => o.op), ['delete', 'delete', 'delete', 'delete']);
+    assert.deepStrictEqual(dels.map((o) => o.path), existingIds.filter((id) => id !== 'CA_unemploymentRate').map((id) => `social_stats/${id}`), 'every other existing document is still deleted');
+    assert.strictEqual(sets.length, 39, '39 of the 40 canonical documents are written');
+    assert.ok(sets.every((o) => o.op === 'set' && o.path !== PROTECTED));
+    for (const p of ['social_stats/US_unemploymentRate', 'social_stats/UK_unemploymentRate', 'social_stats/AU_unemploymentRate']) assert.ok(sets.some((o) => o.path === p), `${p} is written`);
+    assert.strictEqual(sets.filter((o) => o.path.startsWith('social_stats/CA_')).length, 9, 'the other nine Canadian canonical stats are written');
+    assert.ok(sets.some((o) => o.path === 'social_stats/CA_cpiInflation'));
+    assert.strictEqual(canon.n, 39, 'returns only the documents written');
+    assert.ok(canon.logs.some((m) => /Cleared 4 existing social_stats docs \(1 official Canadian record\(s\) kept\)/.test(m)));
+    assert.ok(canon.logs.some((m) => /social_stats: 1 Canadian record\(s\) skipped, not written/.test(m)));
+    assert.ok(canon.logs.some((m) => /social_stats: 39 canonical documents written/.test(m)));
+
+    // Live (upload:live-stats, via batchWrite).
+    const live = await run(U.uploadLiveStats);
+    assert.deepStrictEqual(live.ops.map((o) => o.path).sort(), ['social_stats/AU_unemploymentRate', 'social_stats/CA_cpiInflation', 'social_stats/UK_unemploymentRate', 'social_stats/US_unemploymentRate']);
+    assert.strictEqual(live.n, 4);
+    assert.ok(live.logs.some((m) => /social_stats: 1 Canadian record\(s\) skipped, not written/.test(m)), 'batchWrite reports the skipped record separately');
+
+    // Targeted (scheduler monthly step 6).
+    const targeted = await run(U.uploadTargetedStats);
+    assert.deepStrictEqual(targeted.ops.map((o) => o.path).sort(), ['social_stats/AU_povertyRate', 'social_stats/UK_unemploymentRate', 'social_stats/US_unemploymentRate']);
+    assert.strictEqual(targeted.n, 3);
+    assert.ok(targeted.logs.some((m) => /social_stats \(targeted\): 1 Canadian record\(s\) skipped, not written/.test(m)));
+    assert.ok(targeted.logs.some((m) => /social_stats \(targeted\): 3 documents written/.test(m)));
+
+    // Quarterly socialstats (uploadSocialStats): ids never collide with the protected document; nothing skipped.
+    const social = await run(U.uploadSocialStats);
+    assert.ok(social.n > 0 && social.n === social.ops.length, 'every quarterly record is written');
+    assert.ok(social.ops.some((o) => o.path === 'social_stats/CA_2026_Q4_unemployment'));
+    assert.ok(!social.ops.some((o) => o.path === PROTECTED));
+    assert.ok(!social.logs.some((m) => /skipped/.test(m)));
+  } finally {
+    console.warn = w; console.log = l;
+    Object.assign(fs, saved);
+    WriteBatch.prototype.commit = savedCommit;
+    if (savedClient) require.cache[clientPath] = savedClient; else delete require.cache[clientPath];
+    delete require.cache[uploaderPath];
+  }
 });
 
 test('install is idempotent (no double wrapping)', () => {

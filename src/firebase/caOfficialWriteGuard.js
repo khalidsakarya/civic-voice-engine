@@ -6,6 +6,9 @@
  *   bills             Canadian federal bills      (official LEGISinfo pipeline: bills/legisinfo-*)
  *   department_heads  Canadian cabinet            (replaced by the official ministry pipeline; records kept unchanged)
  *   ministers         federal ministry            (official ministry pipeline only)
+ *   social_stats/CA_unemploymentRate              (only this one document: civic-voice-app's monthly Statistics Canada
+ *                                                  updater, table 14-10-0287-01; every other social_stats document,
+ *                                                  CA_unemployment and the other Canadian stats included, stays writable)
  *
  * Installed once by getDb() (src/firebase/client.js), so it covers every engine path: the scheduler cycles, the manual
  * npm commands, validateCabinet and any script using getDb(). It patches the Firestore SDK's write entry points
@@ -14,7 +17,8 @@
  * other cabinets) are still written. In these collections a write must name a non-Canadian `jurisdiction` or use a
  * us-/uk-/au-/ocd- id; an ambiguous one (e.g. a partial update of a legacy Canadian MP slug) is skipped (fail closed).
  * It never reads Firestore. Other collections and the Cloud Functions in functions/ are not affected.
- * Callers report skipped writes separately with skippedCount() (uploader.batchWrite, validateCabinet).
+ * Callers report skipped writes separately with skippedCount() (uploader.batchWrite, the canonical and targeted
+ * social_stats uploaders, validateCabinet).
  */
 
 'use strict';
@@ -26,6 +30,14 @@ const PIPELINE = {
   bills: 'the official LEGISinfo pipeline',
   department_heads: 'the official ministry pipeline',
   ministers: 'the official ministry pipeline',
+};
+/**
+ * Single documents owned by an official pipeline in collections the engine otherwise still writes. Exact path match
+ * (Firestore ids are case-sensitive), whatever the data: set, create, update and delete are all skipped, so the
+ * canonical social_stats uploader's collection wipe keeps this document and does not rewrite it.
+ */
+const PROTECTED_DOCS = {
+  'social_stats/CA_unemploymentRate': "civic-voice-app's official Statistics Canada unemployment updater (table 14-10-0287-01)",
 };
 const OFFICIAL_SOURCES = new Set(['ourcommons', 'sencanada', 'legisinfo', 'ourcommons-ministry']);
 const OFFICIAL_ID = /^(ca-mp-|ca-sen-|ca-min-|legisinfo-)/;
@@ -43,8 +55,10 @@ const skipped = [];
  */
 function protectedReason(docPath, data) {
   const parts = String(docPath).split('/');
-  if (parts.length !== 2) return null; // only top-level documents of the four collections
+  if (parts.length !== 2) return null; // only top-level documents of the four collections and PROTECTED_DOCS
   const [collection, id] = parts;
+  const docOwner = PROTECTED_DOCS[`${collection}/${id}`]; // keys contain '/', so no Object.prototype name can match
+  if (docOwner) return `official Canadian record managed by ${docOwner}`;
   if (!PIPELINE[collection]) return null;
   const owner = PIPELINE[collection];
   if (collection === 'ministers') return `the ministers collection is written only by ${owner}`;

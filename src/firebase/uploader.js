@@ -1512,14 +1512,17 @@ async function uploadSocialStatsCanonical() {
   const existing = await db.collection('social_stats').get();
   if (existing.size > 0) {
     const delBatch = db.batch();
+    const beforeDel = skippedCount();
     existing.docs.forEach(d => delBatch.delete(d.ref));
+    const kept = skippedCount() - beforeDel; // official records the write guard keeps (social_stats/CA_unemploymentRate)
     await delBatch.commit();
-    console.log(`[firebase]   Cleared ${existing.size} existing social_stats docs`);
+    console.log(`[firebase]   Cleared ${existing.size - kept} existing social_stats docs${kept ? ` (${kept} official Canadian record(s) kept)` : ''}`);
   }
 
   // ── 2. Build & write canonical 32 docs ───────────────────────────────────
   const writeBatch = db.batch();
   let count = 0;
+  let skipped = 0;
 
   for (const [statName, countryDefs] of Object.entries(CANONICAL_STAT_DEFS)) {
     for (const country of CANONICAL_COUNTRIES) {
@@ -1537,12 +1540,14 @@ async function uploadSocialStatsCanonical() {
         last_updated: now,
       });
 
+      const before = skippedCount(); // set is synchronous, so this counts exactly this document
       writeBatch.set(db.collection('social_stats').doc(docId), doc);
-      count++;
+      if (skippedCount() > before) skipped++; else count++;
     }
   }
 
   await writeBatch.commit();
+  if (skipped > 0) console.warn(`[firebase] ⚠ social_stats: ${skipped} Canadian record(s) skipped, not written (managed by the official pipelines)`);
   console.log(`[firebase] ✓ social_stats: ${count} canonical documents written (${Object.keys(CANONICAL_STAT_DEFS).length} stats × ${CANONICAL_COUNTRIES.length} countries)`);
   return count;
 }
@@ -1663,11 +1668,13 @@ async function uploadTargetedStats() {
   const db    = getDb();
   const batch = db.batch();
   let count   = 0;
+  let skipped = 0;
 
   for (const r of results) {
     if (!r.ok) continue; // skip failed fetches
     const docId = sanitizeId(`${r.country}_${r.stat}`);
     const ref   = db.collection('social_stats').doc(docId);
+    const before = skippedCount(); // set is synchronous, so this counts exactly this document
     batch.set(ref, stripUndefined({
       country:      r.country,
       statName:     r.stat,
@@ -1680,10 +1687,11 @@ async function uploadTargetedStats() {
       fetchedAt:    fetchedAt ?? r.fetchedAt ?? null,
       last_updated: now,
     }));
-    count++;
+    if (skippedCount() > before) skipped++; else count++;
   }
 
   await batch.commit();
+  if (skipped > 0) console.warn(`[firebase] ⚠ social_stats (targeted): ${skipped} Canadian record(s) skipped, not written (managed by the official pipelines)`);
   console.log(`[firebase] ✓ social_stats (targeted): ${count} documents written`);
   return count;
 }
