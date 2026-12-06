@@ -1,4 +1,5 @@
 const admin = require('firebase-admin');
+const { installCaOfficialWriteGuard } = require('./caOfficialWriteGuard');
 
 let _db = null;
 
@@ -33,6 +34,9 @@ function getDb() {
     admin.initializeApp({ credential });
   }
 
+  // Canadian MP, Senate, LEGISinfo and ministry records are managed by the official pipelines in civic-voice-app:
+  // the legacy engine skips any write to them (see caOfficialWriteGuard.js). Installed before the first write.
+  installCaOfficialWriteGuard();
   _db = admin.firestore();
   return _db;
 }

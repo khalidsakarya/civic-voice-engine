@@ -1,0 +1,151 @@
+/**
+ * Tests for the Canadian official-records write guard (src/firebase/caOfficialWriteGuard.js).
+ * Hermetic: no credentials, no network, no Firestore server. Firestore SDK objects are created offline
+ * (project "demo-guard", emulator host pointed at a closed local port so a leaked write would fail, not reach a server).
+ *
+ *   node test/ca-official-write-guard.test.js
+ */
+'use strict';
+
+process.env.FIRESTORE_EMULATOR_HOST = '127.0.0.1:9';
+
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const { Firestore } = require('firebase-admin/firestore');
+const G = require('../src/firebase/caOfficialWriteGuard');
+
+const queue = [];
+const test = (name, fn) => queue.push({ name, fn });
+const ROOT = path.join(__dirname, '..');
+const quiet = async (fn) => { const w = console.warn; console.warn = () => {}; try { return await fn(); } finally { console.warn = w; } };
+const within = (p, ms, label) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(`${label}: did not resolve within ${ms} ms (write reached the network?)`)), ms))]);
+
+test('protected: official ids, Canadian jurisdiction, official sources and the whole ministers collection', () => {
+  const blocked = [
+    ['members/ca-mp-28286', null],
+    ['members/ca-sen-12345', null],
+    ['members/ziad-aboultaif', { name: 'Ziad Aboultaif', jurisdiction: 'CA' }], // legacy Canadian MP slug
+    ['members/anything', { officialSource: 'sencanada' }],
+    ['bills/legisinfo-45-1-c-5', null],
+    ['bills/ca-bill-c2-2025', null], // legacy Canadian bill
+    ['bills/some-bill', { jurisdiction: 'CA' }],
+    ['department_heads/ca-mark-carney', null], // legacy Canadian cabinet (validateCabinet updates these)
+    ['department_heads/ca-chrystia-freeland', { title: 'x' }],
+    ['ministers/ca-min-28286', null],
+    ['ministers/anything', { jurisdiction: 'US' }],
+  ];
+  for (const [p, d] of blocked) assert.ok(G.protectedReason(p, d), `${p} must be protected`);
+});
+
+test('not protected: other jurisdictions (incl. US-CA California), other collections, subcollections', () => {
+  const allowed = [
+    ['members/john-smith', { jurisdiction: 'US' }],
+    ['members/ca-gov-newsom', { jurisdiction: 'US-CA' }], // California: the ca- prefix is not applied to members
+    ['members/uk-mp-1', { jurisdiction: 'UK' }],
+    ['members/au-sen-1', { jurisdiction: 'AU' }],
+    ['bills/ocd-bill_004e410d', { jurisdiction: 'US-CA' }],
+    ['department_heads/us-secretary-of-state', { jurisdiction: 'US' }],
+    ['department_heads/au-pm', { jurisdiction: 'AU' }],
+    ['votes/45-1-119', { billId: 'C-5' }],
+    ['member_votes/ca-x', { jurisdiction: 'CA' }],
+    ['member_attendance/x', { jurisdiction: 'CA' }],
+    ['social_stats/CA_unemploymentRate', { jurisdiction: 'CA' }],
+    ['summary_stats/member_stats', {}],
+    ['scheduler_status/weekly', {}],
+    ['members/ca-mp-1/history/x', { jurisdiction: 'CA' }],
+  ];
+  for (const [p, d] of allowed) assert.strictEqual(G.protectedReason(p, d), null, `${p} must stay writable`);
+});
+
+test('WriteBatch: a mixed legacy batch keeps US/UK/AU members and drops only the Canadian ones (uploader.batchWrite shape)', async () => {
+  G.installCaOfficialWriteGuard();
+  const db = new Firestore({ projectId: 'demo-guard' });
+  const batch = db.batch();
+  const records = [
+    { id: 'ziad-aboultaif', jurisdiction: 'CA', name: 'Ziad Aboultaif' },
+    { id: 'ca-mp-89100', jurisdiction: 'CA', officialSource: 'ourcommons' },
+    { id: 'john-smith', jurisdiction: 'US', name: 'John Smith' },
+    { id: 'uk-1', jurisdiction: 'UK', name: 'A B' },
+    { id: 'au-1', jurisdiction: 'AU', name: 'C D' },
+  ];
+  await quiet(() => records.forEach((r) => batch.set(db.collection('members').doc(r.id), r, { merge: true })));
+  assert.strictEqual(batch._opCount, 3, 'three non-Canadian writes remain in the batch');
+  const ops = G.skippedWrites().filter((s) => s.op === 'batch.set').map((s) => s.path);
+  assert.ok(ops.includes('members/ziad-aboultaif') && ops.includes('members/ca-mp-89100'));
+});
+
+test('WriteBatch: validateCabinet-style updates and deletes of Canadian department_heads are dropped; US kept', async () => {
+  G.installCaOfficialWriteGuard();
+  const db = new Firestore({ projectId: 'demo-guard' });
+  const batch = db.batch();
+  await quiet(() => {
+    batch.update(db.collection('department_heads').doc('ca-chrystia-freeland'), { name: 'X', title: 'Y' });
+    batch.update(db.collection('department_heads').doc('ca-mark-carney'), 'title', 'Prime Minister');
+    batch.delete(db.collection('department_heads').doc('ca-steven-guilbeault'));
+    batch.set(db.collection('ministers').doc('ca-min-1'), { name: 'Z' });
+    batch.set(db.collection('bills').doc('legisinfo-45-1-c-1'), { title: 'T' });
+    batch.update(db.collection('department_heads').doc('us-secretary-of-state'), { title: 'Secretary of State' });
+  });
+  assert.strictEqual(batch._opCount, 1, 'only the US update remains');
+});
+
+test('DocumentReference and BulkWriter: protected writes resolve immediately without contacting Firestore', async () => {
+  G.installCaOfficialWriteGuard();
+  const db = new Firestore({ projectId: 'demo-guard' });
+  await quiet(async () => {
+    assert.strictEqual(await within(db.doc('members/ca-sen-1').set({ name: 'S' }), 1000, 'doc.set'), undefined);
+    assert.strictEqual(await within(db.doc('bills/legisinfo-45-1-c-2').update({ status: 'x' }), 1000, 'doc.update'), undefined);
+    assert.strictEqual(await within(db.doc('department_heads/ca-mark-carney').delete(), 1000, 'doc.delete'), undefined);
+    assert.strictEqual(await within(db.collection('members').add({ jurisdiction: 'CA', name: 'New' }).then(() => 'added'), 1000, 'collection.add'), 'added');
+    const bw = db.bulkWriter();
+    assert.strictEqual(await within(bw.set(db.doc('ministers/ca-min-2'), { name: 'M' }), 1000, 'bulkWriter.set'), undefined);
+    await within(bw.close(), 1000, 'bulkWriter.close');
+  });
+});
+
+test('install is idempotent (no double wrapping)', () => {
+  G.installCaOfficialWriteGuard();
+  const { WriteBatch, DocumentReference } = require('firebase-admin/firestore');
+  const a = WriteBatch.prototype.set; const b = DocumentReference.prototype.update;
+  G.installCaOfficialWriteGuard();
+  assert.strictEqual(WriteBatch.prototype.set, a);
+  assert.strictEqual(DocumentReference.prototype.update, b);
+});
+
+test('coverage: getDb() installs the guard before returning Firestore, and no engine file bypasses getDb()', () => {
+  const client = fs.readFileSync(path.join(ROOT, 'src/firebase/client.js'), 'utf8');
+  const install = client.indexOf('installCaOfficialWriteGuard();');
+  const firestore = client.indexOf('_db = admin.firestore();');
+  assert.ok(install > 0 && install < firestore, 'the guard is installed in getDb() before admin.firestore()');
+  const offenders = [];
+  // Whole repository (scheduler, uploaders, ingestion, root tmp_* scripts), except dependencies and the Cloud Functions.
+  const SKIP_DIRS = new Set(['node_modules', '.git', '.claude', 'functions', 'output', 'test']);
+  const walk = (dir) => fs.readdirSync(dir, { withFileTypes: true }).forEach((e) => {
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) return SKIP_DIRS.has(e.name) ? undefined : walk(p);
+    if (!e.name.endsWith('.js')) return;
+    const rel = path.relative(ROOT, p).replace(/\\/g, '/');
+    if (rel === 'src/firebase/client.js' || rel === 'src/firebase/caOfficialWriteGuard.js') return;
+    // Importing helpers such as FieldValue is fine; creating a separate Firestore instance would bypass getDb().
+    if (/initializeApp\(|admin\.firestore\(\)|new Firestore\(|getFirestore\(|require\(['"]@google-cloud\/firestore['"]\)/.test(fs.readFileSync(p, 'utf8'))) offenders.push(rel);
+  });
+  walk(ROOT);
+  assert.deepStrictEqual(offenders, [], 'every engine write goes through getDb()');
+});
+
+test('scope: Cloud Functions are not changed or guarded (they write summary_stats only)', () => {
+  const fn = fs.readFileSync(path.join(ROOT, 'functions/index.js'), 'utf8');
+  assert.ok(!/caOfficialWriteGuard/.test(fn));
+  const targets = [...fn.matchAll(/collection\('([^']+)'\)\.doc\([^)]*\)\.set\(/g)].map((m) => m[1]);
+  assert.deepStrictEqual([...new Set(targets)], ['summary_stats']);
+});
+
+(async () => {
+  let passed = 0; let failed = 0;
+  for (const { name, fn } of queue) {
+    try { await fn(); passed += 1; console.log(`  ok - ${name}`); } catch (err) { failed += 1; console.log(`  FAIL - ${name}\n    ${String(err.message).split('\n')[0]}`); }
+  }
+  console.log(`\n${passed} passed, ${failed} failed (hermetic: no credentials, no network, no Firestore)`);
+  process.exit(failed ? 1 : 0);
+})();

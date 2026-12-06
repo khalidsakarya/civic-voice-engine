@@ -104,7 +104,8 @@
     "validate:subnational-jurisdictions": "node ../civic-voice-app/engine/validate-subnational-jurisdictions.cjs",
     "seed-and-validate:subnational-jurisdictions": "npm run seed:subnational-jurisdictions -- --write && npm run validate:subnational-jurisdictions",
     "enrich:subnational-jurisdictions:phase3b": "node ../civic-voice-app/engine/enrich-subnational-jurisdictions-phase3b.cjs",
-    "test": "node --experimental-vm-modules node_modules/.bin/jest"
+    "test": "node --experimental-vm-modules node_modules/.bin/jest",
+    "test:ca-official-guard": "node test/ca-official-write-guard.test.js"
   },
   "keywords": [
     "civic",
