@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const { getDb } = require('./client');
+const { skippedCount } = require('./caOfficialWriteGuard');
 
 const OUTPUT_ROOT = path.resolve(__dirname, '../../output');
 const BATCH_SIZE = 400; // Firestore max is 500 ops per batch
@@ -82,6 +83,7 @@ function serializeFirestoreDocument(record, collectionName) {
 async function batchWrite(collectionName, records) {
   const db = getDb();
   let written = 0;
+  let skipped = 0;
 
   for (let i = 0; i < records.length; i += BATCH_SIZE) {
     const chunk = records.slice(i, i + BATCH_SIZE);
@@ -90,13 +92,17 @@ async function batchWrite(collectionName, records) {
     for (const record of chunk) {
       const docId = sanitizeId(record.id || record.sourceId || `auto-${Date.now()}-${Math.random()}`);
       const ref = db.collection(collectionName).doc(docId);
+      const before = skippedCount(); // batch.set is synchronous, so this counts exactly this record
       batch.set(ref, serializeFirestoreDocument(record, collectionName), { merge: true });
+      if (skippedCount() > before) skipped += 1; else written += 1;
     }
 
     await batch.commit();
-    written += chunk.length;
   }
 
+  // Canadian records managed by the official pipelines are skipped by the write guard: reported separately, and the
+  // return value counts only the documents actually written.
+  if (skipped > 0) console.warn(`[firebase] ⚠ ${collectionName}: ${skipped} Canadian record(s) skipped, not written (managed by the official pipelines)`);
   return written;
 }
 
@@ -1946,6 +1952,7 @@ function stripUndefined(obj) {
 }
 
 module.exports = {
+  batchWrite,
   uploadAll,
   uploadBills,
   uploadMembers,

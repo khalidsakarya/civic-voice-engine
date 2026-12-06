@@ -58,6 +58,90 @@ test('not protected: other jurisdictions (incl. US-CA California), other collect
   for (const [p, d] of allowed) assert.strictEqual(G.protectedReason(p, d), null, `${p} must stay writable`);
 });
 
+test('ambiguous writes fail closed: partial updates, deletes and records without jurisdiction to non-identifying ids', () => {
+  const blocked = [
+    ['members/ziad-aboultaif', { photoUrl: 'x' }], // partial update of a legacy Canadian MP slug
+    ['members/ziad-aboultaif', null], // delete, or update(field, value) varargs
+    ['members/some-slug', { name: 'N' }], // merge-set without jurisdiction
+    ['bills/c-5-2025', { status: 'x' }],
+    ['department_heads/finance-minister', { title: 'x' }],
+    ['members/x', { jurisdiction: 'canada' }],
+    ['members/x', { jurisdiction: ' CA ' }],
+  ];
+  for (const [p, d] of blocked) assert.ok(G.protectedReason(p, d), `${p} ${JSON.stringify(d)} must be skipped`);
+  const allowed = [
+    ['department_heads/us-secretary-of-state', { title: 'x' }], // validateCabinet US/UK/AU patches carry no jurisdiction
+    ['department_heads/uk-chancellor', null],
+    ['department_heads/au-treasurer', { name: 'x' }],
+    ['bills/ocd-bill_004e410d', { status: 'x' }],
+    ['members/uk_theyworkforyou_mps', { error: 'x', sourceId: 'uk_theyworkforyou_mps' }], // existing UK source record
+    ['members/john-smith', { jurisdiction: 'US', photoUrl: 'x' }],
+    ['bills/hb-1', { jurisdiction: 'US-CA' }],
+  ];
+  for (const [p, d] of allowed) assert.strictEqual(G.protectedReason(p, d), null, `${p} must stay writable`);
+});
+
+test('batch: ambiguous partial updates of legacy Canadian records are dropped; US/UK/AU partial updates are kept', async () => {
+  G.installCaOfficialWriteGuard();
+  const db = new Firestore({ projectId: 'demo-guard' });
+  const batch = db.batch();
+  await quiet(() => {
+    batch.update(db.doc('members/ziad-aboultaif'), { photoUrl: 'p' });
+    batch.update(db.doc('members/ziad-aboultaif'), 'party', 'X');
+    batch.set(db.doc('members/burton-bailey'), { name: 'B' }, { merge: true });
+    batch.delete(db.doc('bills/c-5-2025'));
+    batch.update(db.doc('department_heads/us-secretary-of-state'), { title: 'Secretary of State' });
+    batch.update(db.doc('department_heads/uk-chancellor'), { title: 'Chancellor' });
+    batch.update(db.doc('department_heads/au-treasurer'), { title: 'Treasurer' });
+    batch.update(db.doc('members/john-smith'), { jurisdiction: 'US', photoUrl: 'p' });
+  });
+  assert.strictEqual(batch._opCount, 4, 'the four non-Canadian updates remain');
+});
+
+test('reporting: batchWrite returns only documents written and reports skipped Canadian records separately', async () => {
+  G.installCaOfficialWriteGuard();
+  const db = new Firestore({ projectId: 'demo-guard' });
+  const { WriteBatch } = require('firebase-admin/firestore');
+  const clientPath = require.resolve('../src/firebase/client');
+  const uploaderPath = require.resolve('../src/firebase/uploader');
+  const savedClient = require.cache[clientPath];
+  const savedCommit = WriteBatch.prototype.commit;
+  const committed = [];
+  require.cache[clientPath] = { id: clientPath, filename: clientPath, loaded: true, exports: { getDb: () => db } };
+  delete require.cache[uploaderPath];
+  WriteBatch.prototype.commit = function fakeCommit() { committed.push(this._opCount); return Promise.resolve([]); };
+  const warnings = [];
+  const w = console.warn; console.warn = (m) => warnings.push(String(m));
+  try {
+    const { batchWrite } = require('../src/firebase/uploader');
+    const written = await batchWrite('members', [
+      { id: 'ziad-aboultaif', jurisdiction: 'CA', name: 'A' },
+      { id: 'ca-sen-1', jurisdiction: 'CA', name: 'S' },
+      { id: 'john-smith', jurisdiction: 'US', name: 'J' },
+      { id: 'uk-1', jurisdiction: 'UK', name: 'U' },
+      { id: 'au-1', jurisdiction: 'AU', name: 'O' },
+    ]);
+    assert.strictEqual(written, 3, 'only the written documents are counted');
+    assert.deepStrictEqual(committed, [3]);
+    assert.ok(warnings.some((m) => /members: 2 Canadian record\(s\) skipped, not written/.test(m)), 'skipped records are reported separately');
+    assert.strictEqual(await batchWrite('members', [{ id: 'uk-2', jurisdiction: 'UK' }]), 1);
+    assert.ok(!warnings.some((m) => /members: 0 Canadian/.test(m)));
+  } finally {
+    console.warn = w;
+    WriteBatch.prototype.commit = savedCommit;
+    if (savedClient) require.cache[clientPath] = savedClient; else delete require.cache[clientPath];
+    delete require.cache[uploaderPath];
+  }
+});
+
+test('reporting: validateCabinet counts skipped patches separately in its log and audit status', () => {
+  const src = fs.readFileSync(path.join(ROOT, 'src/ingestion/validateCabinet.js'), 'utf8');
+  assert.strictEqual((src.match(/const before = skippedCount\(\);\s*\n\s*batch\.update\(/g) || []).length, 2, 'both patch loops count skipped writes');
+  assert.strictEqual((src.match(/import_status:\s*statusFor\(changes\.length, skipped\)/g) || []).length, 2);
+  assert.strictEqual((src.match(/document\(s\) patched\$\{skipped \?/g) || []).length, 2);
+  assert.ok(/'skipped_official_pipeline'/.test(src));
+});
+
 test('WriteBatch: a mixed legacy batch keeps US/UK/AU members and drops only the Canadian ones (uploader.batchWrite shape)', async () => {
   G.installCaOfficialWriteGuard();
   const db = new Firestore({ projectId: 'demo-guard' });

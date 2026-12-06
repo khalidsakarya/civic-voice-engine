@@ -11,8 +11,10 @@
  * npm commands, validateCabinet and any script using getDb(). It patches the Firestore SDK's write entry points
  * (WriteBatch, which also carries transactions; DocumentReference; BulkWriter). A protected write is SKIPPED with a
  * warning instead of throwing, so the other records of a mixed batch (US, UK, Australian members, US state bills,
- * other cabinets) are still written. It never reads Firestore. Other collections and the Cloud Functions in functions/
- * are not affected.
+ * other cabinets) are still written. In these collections a write must name a non-Canadian `jurisdiction` or use a
+ * us-/uk-/au-/ocd- id; an ambiguous one (e.g. a partial update of a legacy Canadian MP slug) is skipped (fail closed).
+ * It never reads Firestore. Other collections and the Cloud Functions in functions/ are not affected.
+ * Callers report skipped writes separately with skippedCount() (uploader.batchWrite, validateCabinet).
  */
 
 'use strict';
@@ -29,6 +31,8 @@ const OFFICIAL_SOURCES = new Set(['ourcommons', 'sencanada', 'legisinfo', 'ourco
 const OFFICIAL_ID = /^(ca-mp-|ca-sen-|ca-min-|legisinfo-)/;
 /** Legacy Canadian ids: bills `ca-bill-…`, cabinet `ca-<name>`. Not applied to members (US/UK/AU member ids vary). */
 const LEGACY_CA_ID = /^ca-/;
+/** Ids that identify a non-Canadian record on their own (cabinets us-/uk-/au-, UK sources uk_…, US state bills ocd-…). */
+const FOREIGN_ID = /^((us|uk|au)[-_]|ocd-)/i;
 
 const skipped = [];
 
@@ -46,11 +50,15 @@ function protectedReason(docPath, data) {
   if (collection === 'ministers') return `the ministers collection is written only by ${owner}`;
   if (OFFICIAL_ID.test(id)) return `official Canadian record managed by ${owner}`;
   if (collection !== 'members' && LEGACY_CA_ID.test(id)) return `Canadian record superseded by ${owner}`;
-  if (data && typeof data === 'object' && !Array.isArray(data)) {
-    if (data.jurisdiction === 'CA') return `Canadian record (jurisdiction CA) managed by ${owner}`;
-    if (OFFICIAL_SOURCES.has(data.officialSource)) return `official Canadian record managed by ${owner}`;
-  }
-  return null;
+  const fields = data && typeof data === 'object' && !Array.isArray(data) ? data : {};
+  const jurisdiction = typeof fields.jurisdiction === 'string' ? fields.jurisdiction.trim() : '';
+  if (/^(ca|canada)$/i.test(jurisdiction)) return `Canadian record (jurisdiction ${jurisdiction}) managed by ${owner}`;
+  if (OFFICIAL_SOURCES.has(fields.officialSource)) return `official Canadian record managed by ${owner}`;
+  if (jurisdiction) return null; // explicitly another jurisdiction: US, US-CA, UK, AU, AU-SA, …
+  if (FOREIGN_ID.test(id)) return null;
+  // Fail closed: a partial update, delete or record without `jurisdiction` to an id that does not identify its
+  // jurisdiction (for example a legacy Canadian MP slug such as "ziad-aboultaif") could be a Canadian record.
+  return `cannot confirm a non-Canadian record (no jurisdiction field and no us-/uk-/au-/ocd- id); possibly managed by ${owner}`;
 }
 
 function note(op, ref, reason) {
@@ -99,4 +107,7 @@ function installCaOfficialWriteGuard() {
   }
 }
 
-module.exports = { installCaOfficialWriteGuard, protectedReason, skippedWrites: () => skipped.slice() };
+/** Number of writes skipped so far in this process; callers diff it around a write to report skipped writes separately. */
+const skippedCount = () => skipped.length;
+
+module.exports = { installCaOfficialWriteGuard, protectedReason, skippedWrites: () => skipped.slice(), skippedCount };
