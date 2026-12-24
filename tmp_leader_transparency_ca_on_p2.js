@@ -24,13 +24,21 @@
  *     (lobbyist.oico.on.ca requires authentication; no public API or dataset)
  *   - Ford's specific trust/holdings type and value (pds.oico.on.ca JS-rendered portal)
  *
- * Merge only. No deletes. Default: DRY RUN. Pass --write to commit.
+ * Merge only. No deletes. Prints what it would have written. Writing is turned off, see below.
  */
+
+// WRITING IS TURNED OFF (December 2026). This was a one-time load of May 2026. With --write it would put back the
+// lobbying and stock holding records of Ontario's premier as they were collected then, over the newer records. The
+// checked tools in the civic-voice-app repository (engine/) now maintain these records.
+if (process.argv.includes('--write')) {
+  console.error('Refused: this script can no longer write. Use the checked tools in civic-voice-app/engine.');
+  process.exit(1);
+}
 
 require('dotenv').config();
 const { getDb } = require('./src/firebase/client');
 
-const WRITE_MODE   = process.argv.includes('--write');
+const WRITE_MODE   = false; // writing is turned off, see above
 const JURISDICTION = 'CA-ON';
 const COLLECTION   = 'subnational_leader_transparency';
 
@@ -146,7 +154,7 @@ async function main() {
 
   if (!WRITE_MODE) {
     console.log('\n[ca-on-p2] DRY RUN — no writes.');
-    console.log('[ca-on-p2] To apply: node tmp_leader_transparency_ca_on_p2.js --write');
+    console.log('[ca-on-p2] Writing is turned off. Use the checked tools in civic-voice-app/engine.');
     return;
   }
 

@@ -27,13 +27,22 @@
  *   CA-YT: salary ✓
  *   CA-NU: salary ✓  (no public sunshine list — rates from assembly indemnity report)
  *
- * DRY RUN by default. Pass --write to commit.
+ * Prints what it would have written. Writing is turned off, see below.
  */
+
+// WRITING IS TURNED OFF (December 2026). This was a one-time load of May 2026. With --write it would put back the
+// salary, conflict of interest, lobbying and activity records of seven provinces and territories' leaders as they
+// were collected then, over the newer records. The checked tools in the civic-voice-app repository (engine/) now
+// maintain these records.
+if (process.argv.includes('--write')) {
+  console.error('Refused: this script can no longer write. Use the checked tools in civic-voice-app/engine.');
+  process.exit(1);
+}
 
 require('dotenv').config();
 const { getDb } = require('./src/firebase/client');
 
-const WRITE_MODE = process.argv.includes('--write');
+const WRITE_MODE = false; // writing is turned off, see above
 const NOW        = new Date().toISOString();
 
 // ─── CA-AB ─────────────────────────────────────────────────────────────────
@@ -354,7 +363,7 @@ async function main() {
 
   if (!WRITE_MODE) {
     console.log('[ca-transparency-patch] DRY RUN — no writes.');
-    console.log('[ca-transparency-patch] To apply: node tmp_ca_provinces_transparency_patch.js --write');
+    console.log('[ca-transparency-patch] Writing is turned off. Use the checked tools in civic-voice-app/engine.');
     return;
   }
 
