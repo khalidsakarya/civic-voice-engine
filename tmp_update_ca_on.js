@@ -17,8 +17,17 @@
  *   CRA Tax:     open.canada.ca package 51c68b86 (puppeteer if axios fails)
  *
  * Merge only. No deletes. No empty overwrites.
- * Default: DRY RUN. Pass --write to commit.
+ * Prints what it would collect. Writing is turned off, see below.
  */
+
+// WRITING IS TURNED OFF (December 2026). With --write this script replaced Ontario's crime, spending, budget,
+// unemployment, GDP, poverty, homelessness, grants and charity records in one step with unchecked figures. It matched
+// any place whose name contains "Ontario", so Thunder Bay's crime figures were stored as the province's.
+// The checked tools in the civic-voice-app repository (engine/) now maintain these records.
+if (process.argv.includes('--write')) {
+  console.error('Refused: this script can no longer write. Use the checked tools in civic-voice-app/engine.');
+  process.exit(1);
+}
 
 require('dotenv').config();
 const axios      = require('axios');
@@ -27,7 +36,7 @@ const { parse }  = require('csv-parse/sync');
 const puppeteer  = require('puppeteer-core');
 const { getDb }  = require('./src/firebase/client');
 
-const WRITE_MODE   = process.argv.includes('--write');
+const WRITE_MODE   = false; // writing is turned off, see above
 const JURISDICTION = 'CA-ON';
 const COLL_ECON    = 'subnational_economic_social_stats';
 const COLL_GRANTS  = 'subnational_grants';
@@ -699,7 +708,7 @@ async function main() {
 
   if (!WRITE_MODE) {
     console.log('\n[ca-on-update] DRY RUN — no writes.');
-    console.log('[ca-on-update] To apply: node tmp_update_ca_on.js --write');
+    console.log('[ca-on-update] Writing is turned off. Use the checked tools in civic-voice-app/engine.');
     return;
   }
 

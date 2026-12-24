@@ -106,7 +106,8 @@
     "enrich:subnational-jurisdictions:phase3b": "node ../civic-voice-app/engine/enrich-subnational-jurisdictions-phase3b.cjs",
     "test": "node --experimental-vm-modules node_modules/.bin/jest",
     "test:ca-official-guard": "node test/ca-official-write-guard.test.js",
-    "test:project-guard": "node test/firebase-project-guard.test.js"
+    "test:project-guard": "node test/firebase-project-guard.test.js",
+    "test:legacy-ontario": "node --test test/legacy-ontario-scripts-no-write.test.js"
   },
   "keywords": [
     "civic",
