@@ -23,14 +23,23 @@
  *                 cited with table numbers and publication dates.
  *
  * Merge only. No deletes. No new docs for unlisted jurisdictions.
- * Default: DRY RUN. Pass --write to commit.
+ * Prints what it would collect. Writing is turned off, see below.
  */
+
+// WRITING IS TURNED OFF (December 2026). With --write this script replaced Ontario's crime, spending, budget,
+// unemployment, GDP, poverty, homelessness, grants and charity records in one step with unchecked figures. It matched
+// any place whose name contains "Ontario", so Thunder Bay's crime figures were stored as the province's.
+// The checked tools in the civic-voice-app repository (engine/) now maintain these records.
+if (process.argv.includes('--write')) {
+  console.error('Refused: this script can no longer write. Use the checked tools in civic-voice-app/engine.');
+  process.exit(1);
+}
 
 require('dotenv').config();
 const axios  = require('axios');
 const { getDb } = require('../firebase/client');
 
-const WRITE_MODE   = process.argv.includes('--write');
+const WRITE_MODE   = false; // writing is turned off, see above
 const TIMEOUT_MS   = 30_000;
 const JURISDICTION = 'CA-ON';
 
@@ -422,7 +431,7 @@ async function main() {
 
   if (!WRITE_MODE) {
     console.log('\n[subnational-detail] DRY RUN — no writes.');
-    console.log('[subnational-detail] To apply: node src/ingestion/subnationalDetailFetcher.js --write');
+    console.log('[subnational-detail] Writing is turned off. Use the checked tools in civic-voice-app/engine.');
     return;
   }
 
